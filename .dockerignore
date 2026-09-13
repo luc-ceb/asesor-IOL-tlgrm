@@ -1,0 +1,15 @@
+# NUNCA en la imagen: el refresh token rota y va por volumen.
+creds.json
+*.creds.json
+.env
+*.lock
+*.tmp
+alertas_state.json
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+.git/
+.gitignore
+probe.py

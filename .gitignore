@@ -1,0 +1,5 @@
+creds.json
+.env
+__pycache__/
+*.pyc
+alertas_state.json

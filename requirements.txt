@@ -1,0 +1,27 @@
+# Versiones verificadas funcionando. El SDK de MCP rompio dos veces durante el
+# desarrollo: mcp 2.x renombro streamablehttp_client, cambio la firma del
+# callback OAuth y paso a httpx2. NO desfijar sin probar.
+#
+# langchain-mcp-adapters queda deliberadamente afuera: pinnea mcp<2 y no convive
+# con la 2.x. El adaptador propio esta en iol_langchain.py.
+
+mcp==2.2.0
+mcp-types==2.2.0
+httpx2==2.12.0
+httpx==0.28.1
+httpx-sse==0.4.3
+
+langchain==1.2.15
+langchain-core==1.6.3
+langchain-anthropic==1.7.2
+anthropic==1.5.0
+
+langgraph==1.1.8
+langgraph-prebuilt==1.0.10
+langgraph-checkpoint==4.0.2
+langgraph-sdk==0.3.13
+
+python-telegram-bot==22.8
+
+pydantic==2.13.2
+pydantic_core==2.46.2

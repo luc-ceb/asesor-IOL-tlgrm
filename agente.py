@@ -25,6 +25,11 @@ DECISIONES DE DISENO
 
 4. Whitelist de chat_id. Sin esto, cualquiera que encuentre el bot consulta tu
    cartera.
+
+5. Re-autorizacion desde Telegram: /login manda el link de IOL; el navegador
+   termina en IOL_REDIRECT_URI?code=...; el usuario pega esa URL con /code (o
+   sola). El code_verifier vive en memoria de este proceso, asi que el codigo
+   pegado no sirve fuera de aca.
 """
 
 import asyncio
@@ -35,12 +40,20 @@ import sys
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.prebuilt import create_react_agent
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+import alertas
 from iol_client import ALLOWLIST, IOLClient
 from iol_langchain import cargar_tools
+from iol_oauth import (
+    LoginInvalido,
+    LoginRequerido,
+    completar_login,
+    iniciar_login,
+    login_pendiente,
+)
 
 log = logging.getLogger("agente")
 
@@ -52,7 +65,8 @@ SYSTEM = """Sos un asistente que consulta la cuenta de inversion del usuario en 
 
 Alcance:
 - Podes consultar cartera, saldos, cotizaciones, historial de precios, cauciones,
-  FCI y estado de ordenes.
+  FCI, estado de ordenes, evolucion del patrimonio y del rendimiento, y simular
+  bonos (simular solo calcula, no compra nada).
 - NO podes comprar, vender, ni modificar nada. No existen esas herramientas aca.
   Si te piden operar, decilo claramente y sugeri hacerlo desde la app de IOL.
 
@@ -122,10 +136,16 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
         log.warning("Chat no autorizado: %s", update.effective_chat.id if update.effective_chat else "?")
         return
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Consulto tu cuenta de IOL: cartera, saldos, cotizaciones, historial.\n"
         "Solo lectura, no puedo operar.\n\n"
-        "Proba: como viene mi cartera / a cuanto esta GGAL / saldo disponible"
+        "Proba: como viene mi cartera / a cuanto esta GGAL / saldo disponible\n\n"
+        "Alertas de precio:\n"
+        "/alerta GGAL < 6000 [BCBA|NYSE|NASDAQ|AMEX] [t0|t1] [nota]\n"
+        "/alertas lista las reglas\n"
+        "/borrar <n> borra una, /borrar GGAL borra todas las de ese ticker\n\n"
+        "/login re-autoriza con IOL si las credenciales vencieron.\n"
+        "/reset borra el historial de la charla."
     )
 
 
@@ -133,7 +153,179 @@ async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
         return
     ctx.chat_data["historial"] = []
-    await update.message.reply_text("Listo, arrancamos de cero.")
+    await update.effective_message.reply_text("Listo, arrancamos de cero.")
+
+
+async def cmd_login(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not autorizado(update):
+        log.warning("/login desde chat no autorizado: %s",
+                    update.effective_chat.id if update.effective_chat else "?")
+        return
+    try:
+        url = await iniciar_login()
+    except Exception as e:
+        log.exception("Fallo el inicio del login")
+        await update.effective_message.reply_text(f"No pude iniciar el login con IOL: {type(e).__name__}.")
+        return
+    # Sin parse_mode: la URL lleva caracteres que Markdown/HTML romperian.
+    await update.effective_message.reply_text(
+        "1. Abri este link y logueate en IOL:\n\n"
+        f"{url}\n\n"
+        "2. En la pantalla de IOL elegi SOLO LECTURA.\n"
+        "3. Al final vas a caer en una pagina de pgaseguros.com. Copia la URL completa "
+        "de la barra de direcciones y pegamela aca (sola o con /code adelante).\n\n"
+        "El link vence en 10 minutos.",
+        disable_web_page_preview=True,
+    )
+
+
+async def _completar(update: Update, texto: str) -> None:
+    try:
+        info = await completar_login(texto)
+    except LoginInvalido as e:
+        await update.effective_message.reply_text(str(e))
+        return
+    except Exception as e:
+        log.exception("Fallo el canje del codigo")
+        await update.effective_message.reply_text(f"Fallo el canje con IOL: {type(e).__name__}. Proba /login de nuevo.")
+        return
+    log.info("Login completado. scope=%s expires_in=%s", info.get("scope"), info.get("expires_in"))
+
+    # Confirmacion real: abrir sesion y ver que tools quedaron. Si el scope es
+    # operativo, el servidor expone tools que la allowlist descarta: avisar.
+    try:
+        async with IOLClient() as iol:
+            n, ignoradas = len(iol.tools_para_llm()), iol.tools_ignoradas
+    except Exception as e:
+        log.exception("Login OK pero fallo la sesion de prueba")
+        await update.effective_message.reply_text(
+            f"Guarde las credenciales, pero la sesion de prueba fallo: {type(e).__name__}.")
+        return
+    msg = f"Listo, conectado a IOL. {n} herramientas de consulta habilitadas."
+    if info.get("scope"):
+        msg += f"\nScope: {info['scope']}"
+    if ignoradas:
+        msg += ("\n\nOjo: IOL expone tools que no uso (" + ", ".join(ignoradas) + "). "
+                "Si alguna es operativa, autorizaste mas que solo lectura: revoca desde IOL y hace /login de nuevo.")
+    await update.effective_message.reply_text(msg)
+
+
+async def cmd_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not autorizado(update):
+        return
+    if not ctx.args:
+        await update.effective_message.reply_text("Uso: /code <URL completa a la que te llevo IOL>")
+        return
+    await _completar(update, " ".join(ctx.args))
+
+
+# --------------------------------------------------------------------------
+# Alertas: las reglas viven en el volumen; alertas.py las relee cada ciclo.
+# Esto es configuracion, no una tool del LLM: el agente no puede crearlas.
+# --------------------------------------------------------------------------
+
+
+async def cmd_alerta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not autorizado(update):
+        return
+    msg = update.effective_message
+    try:
+        regla = alertas.parsear_regla(" ".join(ctx.args))
+    except ValueError as e:
+        await msg.reply_text(str(e))
+        return
+
+    reglas = alertas.cargar_reglas()
+    if any(r.id == regla.id for r in reglas):
+        await msg.reply_text("Esa regla ya existe. /alertas para verlas.")
+        return
+    if len(reglas) >= alertas.MAX_REGLAS:
+        await msg.reply_text(f"Ya hay {alertas.MAX_REGLAS} reglas. Borra alguna con /borrar.")
+        return
+
+    # Se consulta antes de guardar: un ticker o mercado equivocado (SPXL en NYSE
+    # dio asset_not_found) se detecta aca y no en silencio en cada ciclo. Y se
+    # muestra la moneda, porque un umbral en ARS contra un precio en USD no avisa nunca.
+    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+    try:
+        async with IOLClient() as iol:
+            cot = alertas.extraer_cotizacion(
+                await iol.call("get_asset_quote", alertas.QUOTE_ARGS(regla.simbolo, regla.mercado, regla.plazo)))
+    except LoginRequerido:
+        await msg.reply_text("Las credenciales de IOL vencieron. Mandame /login y despues crea la alerta.")
+        return
+    except Exception as e:
+        log.exception("Fallo la consulta al crear alerta")
+        await msg.reply_text(f"No pude consultar {regla.simbolo} en IOL: {type(e).__name__}. No guarde la regla.")
+        return
+    if cot is None:
+        await msg.reply_text(
+            f"IOL no devolvio precio para {regla.simbolo} en {regla.mercado}/{regla.plazo}. "
+            "Revisa ticker y mercado (un CEDEAR va en BCBA). No guarde la regla.")
+        return
+
+    reglas.append(regla)
+    alertas.guardar_reglas(reglas)
+    log.info("Regla creada: %s", regla.id)
+
+    texto = (f"Alerta guardada: {regla.describir()}\n"
+             f"Precio actual: {cot.precio:g} {cot.moneda or ''}")
+    if cot.timestamp:
+        texto += f" ({cot.timestamp:%d/%m %H:%M})"
+    if regla.se_cumple(cot.precio):
+        texto += "\n\nOjo: ya se cumple. Vas a recibir el aviso en el proximo ciclo en rueda."
+    await msg.reply_text(texto)
+
+
+async def cmd_alertas(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not autorizado(update):
+        return
+    reglas = alertas.cargar_reglas()
+    if not reglas:
+        await update.effective_message.reply_text("No hay alertas. Crea una con /alerta GGAL < 6000")
+        return
+    estado = alertas._leer_estado()
+    lineas = []
+    for i, r in enumerate(reglas, 1):
+        marca = "  [disparada, espera rearme]" if estado.get(r.id, {}).get("disparada") else ""
+        lineas.append(f"{i}. {r.describir()}{marca}")
+    await update.effective_message.reply_text(
+        "\n".join(lineas) + "\n\nSe evaluan cada 5 min, lun a vie de 11 a 17.\n"
+        "/borrar <n> quita una, /borrar <TICKER> todas las de ese activo.")
+
+
+async def cmd_borrar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/borrar 2 borra la regla 2; /borrar GGAL borra todas las de ese ticker."""
+    if not autorizado(update):
+        return
+    msg = update.effective_message
+    reglas = alertas.cargar_reglas()
+    if not reglas:
+        await msg.reply_text("No hay alertas para borrar.")
+        return
+    arg = ctx.args[0].strip() if ctx.args else ""
+
+    if arg.isdigit():
+        n = int(arg)
+        if not 1 <= n <= len(reglas):
+            await msg.reply_text(f"No existe la alerta {n}: hay {len(reglas)}. /alertas para ver los numeros.")
+            return
+        quitadas = [reglas.pop(n - 1)]
+    elif arg:
+        simbolo = arg.upper()
+        quitadas = [r for r in reglas if r.simbolo == simbolo]
+        if not quitadas:
+            await msg.reply_text(f"No hay alertas de {simbolo}. /alertas para verlas.")
+            return
+        reglas = [r for r in reglas if r.simbolo != simbolo]
+    else:
+        await msg.reply_text("Uso: /borrar <n> (una regla) o /borrar <TICKER> (todas las de ese activo).")
+        return
+
+    alertas.guardar_reglas(reglas)
+    log.info("Reglas borradas: %s", ", ".join(r.id for r in quitadas))
+    await msg.reply_text("Borrada" + ("s" if len(quitadas) > 1 else "") + ":\n"
+                         + "\n".join(f"- {r.describir()}" for r in quitadas))
 
 
 async def on_mensaje(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -142,15 +334,70 @@ async def on_mensaje(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                     update.effective_chat.id if update.effective_chat else "?")
         return
 
+    entrada = update.effective_message.text or ""
+    # La URL del callback pegada sin /code: con un login en curso, no va al LLM.
+    if login_pendiente() and "code=" in entrada and "state=" in entrada:
+        await _completar(update, entrada)
+        return
+
     await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
     historial = ctx.chat_data.get("historial", [])
     try:
-        texto, nuevo = await responder(update.message.text, historial)
+        texto, nuevo = await responder(entrada, historial)
         ctx.chat_data["historial"] = nuevo
+    except LoginRequerido:
+        log.error("Sin credenciales de IOL utilizables")
+        texto = "Las credenciales de IOL vencieron o no estan. Mandame /login para re-autorizar."
     except Exception as e:
         log.exception("Fallo el turno")
         texto = f"Se rompio algo consultando IOL: {type(e).__name__}. Proba de nuevo."
-    await update.message.reply_text(texto[:4000])
+    await update.effective_message.reply_text(texto[:4000])
+
+
+# Menu de comandos que muestra Telegram al tocar "/". Se registra en cada arranque,
+# asi que agregar un comando aca alcanza: no hace falta tocar BotFather.
+COMANDOS = [
+    BotCommand("alerta", "Crear alerta: /alerta GGAL < 6000 [mercado] [plazo] [nota]"),
+    BotCommand("alertas", "Listar las alertas de precio"),
+    BotCommand("borrar", "Borrar alerta: /borrar 2 o /borrar GGAL"),
+    BotCommand("reset", "Borrar el historial de la charla"),
+    BotCommand("login", "Re-autorizar con IOL"),
+    BotCommand("code", "Completar el login: /code <URL>"),
+    BotCommand("ayuda", "Ver todos los comandos"),
+]
+
+
+def alertas_en_bot() -> bool:
+    """ALERTAS_EN_BOT=0 lo apaga, para el caso de correr alertas.py en un
+    contenedor aparte: dos loops mandarian cada aviso dos veces."""
+    return os.environ.get("ALERTAS_EN_BOT", "1").strip().lower() not in ("0", "false", "no")
+
+
+async def _post_init(app: Application) -> None:
+    try:
+        await app.bot.set_my_commands(COMANDOS)
+    except Exception:
+        # Es cosmetico: si falla, los comandos funcionan igual.
+        log.exception("No pude registrar el menu de comandos")
+
+    # El loop de alertas corre en este mismo proceso: un solo contenedor, y el
+    # refresh del token serializado por el mismo lock (iol_oauth._store_lock_async).
+    # alertas.loop() nunca termina por un ciclo fallido; solo se cancela al apagar.
+    if alertas_en_bot():
+        app.bot_data["tarea_alertas"] = asyncio.create_task(alertas.loop(), name="alertas")
+        log.info("Loop de alertas arrancado adentro del bot. Avisos a chat %s", alertas.chat_destino())
+    else:
+        log.info("ALERTAS_EN_BOT=0: el loop de alertas no corre en este proceso")
+
+
+async def _post_stop(app: Application) -> None:
+    tarea = app.bot_data.pop("tarea_alertas", None)
+    if tarea:
+        tarea.cancel()
+        try:
+            await tarea
+        except asyncio.CancelledError:
+            pass
 
 
 def main() -> None:
@@ -170,9 +417,14 @@ def main() -> None:
     if not os.environ.get("ANTHROPIC_API_KEY"):
         sys.exit("Falta ANTHROPIC_API_KEY")
 
-    app = Application.builder().token(token).build()
-    app.add_handler(CommandHandler("start", cmd_start))
+    app = Application.builder().token(token).post_init(_post_init).post_stop(_post_stop).build()
+    app.add_handler(CommandHandler(["start", "ayuda", "help"], cmd_start))
     app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("code", cmd_code))
+    app.add_handler(CommandHandler("alerta", cmd_alerta))
+    app.add_handler(CommandHandler("alertas", cmd_alertas))
+    app.add_handler(CommandHandler("borrar", cmd_borrar))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_mensaje))
     log.info("Bot arriba. Chats autorizados: %s", chats_permitidos())
     app.run_polling()

@@ -23,7 +23,14 @@ from typing import Any
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from iol_oauth import SERVER_URL, build_provider, ensure_fresh_token, mcp_httpx
+from iol_oauth import (
+    SERVER_URL,
+    LoginRequerido,
+    build_provider,
+    ensure_fresh_token,
+    mcp_httpx,
+    token_utilizable,
+)
 
 log = logging.getLogger("iol")
 
@@ -51,6 +58,14 @@ LECTURA = {
     "get_order_status",
     "get_stop_loss_and_take_profit",
     "get_ddjj",
+    # Sumadas 2026-11-09 (inventario de noviembre). Todas leen o calculan; ninguna
+    # ejecuta. update_access_mode queda AFUERA: puede ampliar su propio scope.
+    "get_aum_evolution",
+    "get_return_evolution",
+    "show_portfolio_treemap",
+    "simulate_fixed_income_by_amount",
+    "simulate_fixed_income_by_nominals",
+    "get_access_mode",
 }
 
 VALIDACION = {
@@ -99,6 +114,10 @@ class IOLClient:
             try:
                 await self._conectar()
                 return
+            except LoginRequerido:
+                # No es transitorio: reintentar no lo arregla.
+                await self._desconectar()
+                raise
             except Exception as e:
                 await self._desconectar()
                 if intento == self.max_reintentos:
@@ -113,6 +132,8 @@ class IOLClient:
         # asi que renovamos nosotros y le damos un access token fresco.
         if await ensure_fresh_token():
             log.info("Token renovado antes de abrir la sesion")
+        if not token_utilizable():
+            raise LoginRequerido("No hay token de IOL valido y el refresh fallo. Re-autoriza con /login.")
 
         self._stack = AsyncExitStack()
         http_client = await self._stack.enter_async_context(
@@ -159,7 +180,7 @@ class IOLClient:
                     # Error de negocio del server: no se reintenta, no es transitorio.
                     raise RuntimeError(f"{nombre} devolvio error: {res.content}")
                 return res.content
-            except ToolNoPermitida:
+            except (ToolNoPermitida, LoginRequerido):
                 raise
             except Exception as e:  # transporte caido, token vencido, stream cortado
                 ultimo_error = e
@@ -195,7 +216,7 @@ async def demo() -> None:
         print(f"{len(iol.tools_para_llm())} tools habilitadas para el agente\n")
         cartera = await iol.call("get_portfolio", {})
         print("PORTAFOLIO:", cartera)
-        quote = await iol.call("get_asset_quote", {"symbol": "GGAL"})
+        quote = await iol.call("get_asset_quote", {"symbol": "GGAL", "market": "BCBA", "term": "t0"})
         print("\nGGAL:", quote)
 
 

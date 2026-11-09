@@ -51,11 +51,25 @@ def _modelo_args(nombre: str, schema: dict | None):
 
 
 def _texto_de_contenido(contenido) -> str:
-    """Aplana el content de MCP a texto para el modelo."""
+    """Aplana el content de MCP a texto para el modelo.
+
+    Bloques no textuales (imagen, recurso de UI como el de show_portfolio_treemap)
+    se resumen en una linea: su repr puede ser un base64 o un HTML enorme que solo
+    gasta contexto, y Telegram no lo puede mostrar igual."""
     partes = []
     for bloque in contenido if isinstance(contenido, list) else [contenido]:
         texto = getattr(bloque, "text", None)
-        partes.append(texto if texto is not None else repr(bloque))
+        if texto is not None:
+            partes.append(texto)
+            continue
+        recurso = getattr(bloque, "resource", None)
+        texto_recurso = getattr(recurso, "text", None) if recurso is not None else None
+        mime = getattr(bloque, "mimeType", None) or getattr(recurso, "mimeType", None)
+        if texto_recurso is not None and mime in ("application/json", "text/plain"):
+            partes.append(texto_recurso[:8000])
+        else:
+            tipo = getattr(bloque, "type", type(bloque).__name__)
+            partes.append(f"(contenido {tipo} {mime or ''} omitido: no se puede mostrar en texto)".replace("  ", " "))
     return "\n".join(partes) if partes else "(sin contenido)"
 
 

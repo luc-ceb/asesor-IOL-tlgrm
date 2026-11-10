@@ -33,6 +33,7 @@ DECISIONES DE DISENO
 """
 
 import asyncio
+from dataclasses import replace
 import logging
 import os
 import sys
@@ -41,7 +42,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.prebuilt import create_react_agent
 from telegram import BotCommand, Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 import alertas
@@ -140,6 +141,11 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "Consulto tu cuenta de IOL: cartera, saldos, cotizaciones, historial.\n"
         "Solo lectura, no puedo operar.\n\n"
         "Proba: como viene mi cartera / a cuanto esta GGAL / saldo disponible\n\n"
+        "Seguimiento (resumen a la apertura, mediodia y cierre + aviso por variacion):\n"
+        "/seguir SPXL AMEX [t0|t1] [3%] agrega o actualiza un ticker\n"
+        "/seguidos lista, /dejar SPXL lo saca\n"
+        "/variacion SPXL 5 avisa cada 5% vs cierre previo (0 apaga)\n"
+        "/precio cotiza los seguidos ahora\n\n"
         "Alertas de precio:\n"
         "/alerta GGAL < 6000 [BCBA|NYSE|NASDAQ|AMEX] [t0|t1] [nota]\n"
         "/alertas lista las reglas\n"
@@ -225,6 +231,32 @@ async def cmd_code(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 # --------------------------------------------------------------------------
 
 
+async def _validar_activo(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
+                          simbolo: str, mercado: str, plazo: str):
+    """Consulta el activo antes de guardar una regla o un seguimiento. Un ticker o
+    mercado equivocado (SPXL en NYSE da asset_not_found: va en AMEX/t1) se detecta
+    aca y no en silencio en cada ciclo. Devuelve la Cotizacion, o None despues de
+    explicarle el problema al usuario."""
+    msg = update.effective_message
+    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+    try:
+        async with IOLClient() as iol:
+            cot = alertas.extraer_cotizacion(
+                await iol.call("get_asset_quote", alertas.QUOTE_ARGS(simbolo, mercado, plazo)))
+    except LoginRequerido:
+        await msg.reply_text("Las credenciales de IOL vencieron. Mandame /login y despues proba de nuevo.")
+        return None
+    except Exception as e:
+        log.exception("Fallo la consulta de %s", simbolo)
+        await msg.reply_text(f"No pude consultar {simbolo} en IOL: {type(e).__name__}. No guarde nada.")
+        return None
+    if cot is None:
+        await msg.reply_text(
+            f"IOL no devolvio precio para {simbolo} en {mercado}/{plazo}. Revisa ticker y mercado "
+            "(un CEDEAR va en BCBA; SPXL y otros ETF de NYSE Arca van en AMEX). No guarde nada.")
+    return cot
+
+
 async def cmd_alerta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
         return
@@ -243,25 +275,8 @@ async def cmd_alerta(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(f"Ya hay {alertas.MAX_REGLAS} reglas. Borra alguna con /borrar.")
         return
 
-    # Se consulta antes de guardar: un ticker o mercado equivocado (SPXL en NYSE
-    # dio asset_not_found) se detecta aca y no en silencio en cada ciclo. Y se
-    # muestra la moneda, porque un umbral en ARS contra un precio en USD no avisa nunca.
-    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
-    try:
-        async with IOLClient() as iol:
-            cot = alertas.extraer_cotizacion(
-                await iol.call("get_asset_quote", alertas.QUOTE_ARGS(regla.simbolo, regla.mercado, regla.plazo)))
-    except LoginRequerido:
-        await msg.reply_text("Las credenciales de IOL vencieron. Mandame /login y despues crea la alerta.")
-        return
-    except Exception as e:
-        log.exception("Fallo la consulta al crear alerta")
-        await msg.reply_text(f"No pude consultar {regla.simbolo} en IOL: {type(e).__name__}. No guarde la regla.")
-        return
+    cot = await _validar_activo(update, ctx, *regla.clave_activo)
     if cot is None:
-        await msg.reply_text(
-            f"IOL no devolvio precio para {regla.simbolo} en {regla.mercado}/{regla.plazo}. "
-            "Revisa ticker y mercado (un CEDEAR va en BCBA). No guarde la regla.")
         return
 
     reglas.append(regla)
@@ -290,7 +305,7 @@ async def cmd_alertas(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         marca = "  [disparada, espera rearme]" if estado.get(r.id, {}).get("disparada") else ""
         lineas.append(f"{i}. {r.describir()}{marca}")
     await update.effective_message.reply_text(
-        "\n".join(lineas) + "\n\nSe evaluan cada 5 min, lun a vie de 11 a 17.\n"
+        "\n".join(lineas) + f"\n\nSe evaluan cada 5 min, {alertas.describir_horarios()}.\n"
         "/borrar <n> quita una, /borrar <TICKER> todas las de ese activo.")
 
 
@@ -328,6 +343,138 @@ async def cmd_borrar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                          + "\n".join(f"- {r.describir()}" for r in quitadas))
 
 
+# --------------------------------------------------------------------------
+# Tickers seguidos: resumen de apertura, mediodia y cierre + alerta por variacion.
+# Igual que las reglas, viven en el volumen y alertas.py los relee cada ciclo.
+# --------------------------------------------------------------------------
+
+
+async def cmd_seguir(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/seguir SPXL AMEX [t1] [3%]"""
+    if not autorizado(update):
+        return
+    msg = update.effective_message
+    try:
+        nuevo = alertas.parsear_seguido(" ".join(ctx.args))
+    except ValueError as e:
+        await msg.reply_text(str(e))
+        return
+    seguidos = alertas.cargar_seguidos()
+    existente = next((s for s in seguidos if s.id == nuevo.id), None)
+    if existente is None and len(seguidos) >= alertas.MAX_SEGUIDOS:
+        await msg.reply_text(f"Ya seguis {alertas.MAX_SEGUIDOS} tickers. Saca alguno con /dejar.")
+        return
+
+    cot = await _validar_activo(update, ctx, *nuevo.clave_activo)
+    if cot is None:
+        return
+    seguidos = [s for s in seguidos if s.id != nuevo.id] + [nuevo]
+    alertas.guardar_seguidos(seguidos)
+    log.info("Seguimiento %s: %s", "actualizado" if existente else "creado", nuevo.id)
+
+    await msg.reply_text(
+        ("Actualizado" if existente else "Siguiendo") + f": {nuevo.describir()}\n\n"
+        + cot.linea(nuevo.simbolo) + "\n\n"
+        "Te mando el precio a la apertura, al mediodia y al cierre de su mercado.",
+        parse_mode=ParseMode.HTML)
+
+
+async def cmd_dejar(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/dejar SPXL deja de seguir ese ticker (en todos los mercados/plazos)."""
+    if not autorizado(update):
+        return
+    msg = update.effective_message
+    if not ctx.args:
+        await msg.reply_text("Uso: /dejar SPXL")
+        return
+    simbolo = ctx.args[0].strip().upper()
+    seguidos = alertas.cargar_seguidos()
+    quedan = [s for s in seguidos if s.simbolo != simbolo]
+    if len(quedan) == len(seguidos):
+        await msg.reply_text(f"No estoy siguiendo {simbolo}. /seguidos para ver la lista.")
+        return
+    alertas.guardar_seguidos(quedan)
+    log.info("Seguimiento borrado: %s", simbolo)
+    await msg.reply_text(f"Listo, dejo de seguir {simbolo}. Las alertas por umbral (/alertas) no se tocan.")
+
+
+async def cmd_seguidos(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if not autorizado(update):
+        return
+    seguidos = alertas.cargar_seguidos()
+    if not seguidos:
+        await update.effective_message.reply_text("No sigo ningun ticker. Agrega uno con /seguir SPXL AMEX")
+        return
+    await update.effective_message.reply_text(
+        "\n".join(f"- {s.describir()}" for s in seguidos)
+        + "\n\nResumen a la apertura, mediodia y cierre de cada mercado.\n"
+        "/variacion SPXL 5 cambia el escalon (0 lo apaga). /precio cotiza todos ahora.")
+
+
+async def cmd_variacion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/variacion SPXL 5: avisar cada 5% de variacion contra el cierre previo."""
+    if not autorizado(update):
+        return
+    msg = update.effective_message
+    if len(ctx.args) != 2:
+        await msg.reply_text("Uso: /variacion SPXL 3   (avisa cada 3% contra el cierre previo; 0 lo apaga)")
+        return
+    simbolo = ctx.args[0].strip().upper()
+    try:
+        paso = alertas.parsear_paso(ctx.args[1])
+    except ValueError as e:
+        await msg.reply_text(str(e))
+        return
+    seguidos = alertas.cargar_seguidos()
+    if not any(s.simbolo == simbolo for s in seguidos):
+        await msg.reply_text(f"No estoy siguiendo {simbolo}. Primero /seguir {simbolo} [mercado].")
+        return
+    seguidos = [replace(s, paso=paso) if s.simbolo == simbolo else s for s in seguidos]
+    alertas.guardar_seguidos(seguidos)
+    log.info("Escalon de variacion de %s: %s%%", simbolo, paso)
+    await msg.reply_text(
+        f"{simbolo}: aviso cada {paso:g}% contra el cierre previo." if paso > 0
+        else f"{simbolo}: alerta por variacion apagada (el resumen diario sigue).")
+
+
+async def cmd_precio(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/precio cotiza los tickers seguidos; /precio SPXL solo ese. Sin LLM."""
+    if not autorizado(update):
+        return
+    msg = update.effective_message
+    seguidos = alertas.cargar_seguidos()
+    if ctx.args:
+        simbolo = ctx.args[0].strip().upper()
+        seguidos = [s for s in seguidos if s.simbolo == simbolo]
+        if not seguidos:
+            await msg.reply_text(f"No sigo {simbolo}. Preguntame en texto libre (\"a cuanto esta {simbolo}\") "
+                                 f"o agregalo con /seguir {simbolo} [mercado].")
+            return
+    if not seguidos:
+        await msg.reply_text("No sigo ningun ticker. Agrega uno con /seguir SPXL AMEX")
+        return
+    await ctx.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+    try:
+        async with IOLClient() as iol:
+            cots = await alertas.cotizar(iol, {s.clave_activo for s in seguidos})
+    except LoginRequerido:
+        await msg.reply_text("Las credenciales de IOL vencieron. Mandame /login para re-autorizar.")
+        return
+    except Exception as e:
+        log.exception("Fallo /precio")
+        await msg.reply_text(f"No pude consultar IOL: {type(e).__name__}.")
+        return
+    lineas = []
+    for s in seguidos:
+        cot = cots.get(s.clave_activo)
+        if cot is None:
+            lineas.append(f"⚠️ <b>{s.simbolo}</b>  sin cotizacion de IOL")
+            continue
+        estado = "" if alertas.en_rueda(s.mercado) else "  <i>(mercado cerrado)</i>"
+        lineas.append(cot.linea(s.simbolo) + estado)
+    await msg.reply_text("\n".join(lineas), parse_mode=ParseMode.HTML)
+
+
 async def on_mensaje(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not autorizado(update):
         log.warning("Mensaje de chat no autorizado: %s",
@@ -357,6 +504,11 @@ async def on_mensaje(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 # Menu de comandos que muestra Telegram al tocar "/". Se registra en cada arranque,
 # asi que agregar un comando aca alcanza: no hace falta tocar BotFather.
 COMANDOS = [
+    BotCommand("precio", "Cotizacion de los tickers seguidos"),
+    BotCommand("seguir", "Seguir ticker: /seguir SPXL AMEX [t1] [3%]"),
+    BotCommand("seguidos", "Listar los tickers seguidos"),
+    BotCommand("variacion", "Escalon de variacion: /variacion SPXL 5"),
+    BotCommand("dejar", "Dejar de seguir: /dejar SPXL"),
     BotCommand("alerta", "Crear alerta: /alerta GGAL < 6000 [mercado] [plazo] [nota]"),
     BotCommand("alertas", "Listar las alertas de precio"),
     BotCommand("borrar", "Borrar alerta: /borrar 2 o /borrar GGAL"),
@@ -425,6 +577,11 @@ def main() -> None:
     app.add_handler(CommandHandler("alerta", cmd_alerta))
     app.add_handler(CommandHandler("alertas", cmd_alertas))
     app.add_handler(CommandHandler("borrar", cmd_borrar))
+    app.add_handler(CommandHandler("seguir", cmd_seguir))
+    app.add_handler(CommandHandler("dejar", cmd_dejar))
+    app.add_handler(CommandHandler("seguidos", cmd_seguidos))
+    app.add_handler(CommandHandler("variacion", cmd_variacion))
+    app.add_handler(CommandHandler("precio", cmd_precio))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_mensaje))
     log.info("Bot arriba. Chats autorizados: %s", chats_permitidos())
     app.run_polling()

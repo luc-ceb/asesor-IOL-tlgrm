@@ -3,3 +3,5 @@ creds.json
 __pycache__/
 *.pyc
 alertas_state.json
+alertas_reglas.json
+seguidos.json

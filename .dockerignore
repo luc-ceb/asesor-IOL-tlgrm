@@ -5,6 +5,8 @@ creds.json
 *.lock
 *.tmp
 alertas_state.json
+alertas_reglas.json
+seguidos.json
 
 __pycache__/
 *.pyc
